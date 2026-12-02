@@ -1,0 +1,92 @@
+name: RLS helper agent pilot
+
+on:
+  push:
+    branches: [ci/rls-helper-privileges]
+    paths: ['.github/workflows/rls-helper-agent-pilot.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rls-helper-agent-pilot
+  cancel-in-progress: false
+
+jobs:
+  pilot:
+    if: github.repository == 'kashua14/evals' && github.ref == 'refs/heads/ci/rls-helper-privileges'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Check provider credentials
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::Add OPENAI_API_KEY to this fork's Actions secrets, then rerun this job."
+            exit 1
+          fi
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0
+        with:
+          persist-credentials: false
+      - name: Fetch pinned public skills over HTTPS
+        run: |
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- submodules/agent-skills
+          test -f skills/supabase/SKILL.md
+          test -f skills/supabase-postgres-best-practices/SKILL.md
+          git submodule status
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Confirm Docker and experiment discovery
+        run: |
+          docker info > /dev/null
+          touch .env
+          pnpm eval:dry -- --suite regression --experiment codex-gpt-6-luna --experiment codex-gpt-6-luna-no-skills --eval resolve-security-003-rls-helper-privileges --runs 1
+      - name: Run one trial per upstream experiment
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          pnpm eval -- --suite regression --experiment codex-gpt-6-luna --experiment codex-gpt-6-luna-no-skills --eval resolve-security-003-rls-helper-privileges --runs 1 --concurrency 1 --timeout-sec 300
+      - name: Validate result files and redact trace
+        if: always()
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+          const key = process.env.OPENAI_API_KEY;
+          const id = 'resolve-security-003-rls-helper-privileges';
+          let complete = true;
+          mkdirSync('pilot-report', { recursive: true });
+          for (const experiment of ['codex-gpt-6-luna', 'codex-gpt-6-luna-no-skills']) {
+            const path = 'results/regression/' + experiment + '/' + id + '/run-1/result.json';
+            if (!existsSync(path)) {
+              console.log('Missing result for ' + experiment);
+              complete = false;
+              continue;
+            }
+            let raw = readFileSync(path, 'utf8');
+            if (key) raw = raw.split(key).join('[REDACTED]');
+            raw = raw.replace(/sk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]');
+            const r = JSON.parse(raw);
+            // Only framework-produced result JSON, never session archives,
+            // the agent's workspace, dotenv files or auth configuration.
+            writeFileSync('pilot-report/' + experiment + '.json', JSON.stringify(r, null, 2));
+            console.log(JSON.stringify({experiment, passed:r.passed, stoppedReason:r.stoppedReason, checks:r.checks?.map(c=>({name:c.name,passed:c.passed})), skills:r.skills, usage:r.usage, agentRunDurationMs:r.agentRunDurationMs}));
+            if (r.stoppedReason !== 'stop' || !Array.isArray(r.checks) || r.checks.length !== 11 || !Array.isArray(r.usage) || !r.usage.some(u=>u.outputTokens>0)) complete=false;
+          }
+          if (!complete) process.exitCode=1;
+          JS
+      - name: Upload pilot result JSON
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rls-helper-agent-pilot-results
+          path: pilot-report/*.json
+          if-no-files-found: warn
+          retention-days: 14
