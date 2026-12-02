@@ -1,0 +1,29 @@
+name: RLS helper regression validation
+on:
+  push:
+    branches: [ci/rls-helper-privileges]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run regression scorer against platform-lite
+        run: pnpm exec vitest run evals/regression/resolve-security-003-rls-helper-privileges/EVAL.test.ts
+      - name: Typecheck
+        if: success() || failure()
+        run: pnpm typecheck
+      - name: Check formatting
+        if: success() || failure()
+        run: pnpm format:check
