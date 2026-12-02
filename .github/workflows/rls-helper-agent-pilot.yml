@@ -1,4 +1,5 @@
 name: RLS helper agent pilot
+run-name: RLS helper agent pilot - clarified project authorisation
 
 on:
   push:
